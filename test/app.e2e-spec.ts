@@ -4,7 +4,7 @@ import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { Pool } from 'pg';
 import request from 'supertest';
-import { setupDatabase } from '../scripts/seed';
+import { seedUsers, setupDatabase } from '../scripts/seed';
 import { AppModule, configureApp } from '../src/app.module';
 
 const url = process.env.TEST_DATABASE_URL;
@@ -27,6 +27,25 @@ describe('Service requests (real PostgreSQL)', () => {
   const body = { pickup: { lat: 30.04, lng: 31.23 }, destination: { lat: 30.06, lng: 31.25 } };
   const createRequest = async (who = 'customer1') =>
     (await post(who, '/requests').send(body).expect(201)).body.id as string;
+
+  const userId = async (who: string) =>
+    (await pool.query('SELECT id FROM users WHERE email = $1', [`${who}@test.local`])).rows[0].id as string;
+
+  // Waits until PostgreSQL reports this many sessions blocked on a lock.
+  const waitForBlocked = async (count: number) => {
+    for (let i = 0; i < 200; i++) {
+      const { rows } = await pool.query(
+        "SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'",
+      );
+      if (rows[0].n >= count) return;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    throw new Error(`Expected ${count} blocked session(s)`);
+  };
+
+  const setAvailability = (who: string, available: boolean) =>
+    api().patch('/providers/me/availability')
+      .set('Authorization', `Bearer ${tokens[who]}`).send({ available });
 
   beforeAll(async () => {
     pool = new Pool({ connectionString: url });
@@ -123,5 +142,109 @@ describe('Service requests (real PostgreSQL)', () => {
       .send({ ...body, pickup: { lat: 200, lng: 0 } }).expect(400);
     await post('customer1', '/requests').send({ ...body, status: 'COMPLETED' }).expect(400);
     await post('provider1', '/requests/not-a-uuid/accept').expect(400);
+  });
+
+  describe('concurrent availability changes', () => {
+    it('rejects an accept that waits behind a change to unavailable', async () => {
+      const id = await createRequest();
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        await client.query('UPDATE users SET is_available = false WHERE id = $1', [await userId('provider1')]);
+        const accept = post('provider1', `/requests/${id}/accept`).then((r) => r);
+        await waitForBlocked(1);
+        await client.query('COMMIT');
+        expect((await accept).status).toBe(403);
+      } finally {
+        await client.query('ROLLBACK');
+        client.release();
+      }
+    });
+
+    it('makes an availability change wait for an accept in progress', async () => {
+      const id = await createRequest();
+      const client = await pool.connect();
+      try {
+        // Holding the request row stops the accept after it has locked the provider.
+        await client.query('BEGIN');
+        await client.query('SELECT 1 FROM service_requests WHERE id = $1 FOR UPDATE', [id]);
+        const accept = post('provider1', `/requests/${id}/accept`).then((r) => r);
+        await waitForBlocked(1);
+        const toggle = setAvailability('provider1', false).then((r) => r);
+        await waitForBlocked(2);
+        await client.query('COMMIT');
+        expect((await accept).status).toBe(200);
+        expect((await toggle).status).toBe(200);
+      } finally {
+        await client.query('ROLLBACK');
+        client.release();
+      }
+    });
+  });
+
+  describe('database constraints, without the application', () => {
+    const insert = (customerId: string, providerId: string | null = null, status = 'PENDING') =>
+      pool.query(
+        `INSERT INTO service_requests
+           (customer_id, provider_id, status, pickup_lat, pickup_lng, destination_lat, destination_lng)
+         VALUES ($1,$2,$3,30,31,30,31) RETURNING id`,
+        [customerId, providerId, status],
+      );
+
+    it('refuses a second active request for a provider', async () => {
+      const [c, p] = [await userId('customer1'), await userId('provider1')];
+      await insert(c, p, 'ACCEPTED');
+      await expect(insert(c, p, 'ACCEPTED')).rejects.toMatchObject({
+        code: '23505', constraint: 'one_active_request_per_provider',
+      });
+    });
+
+    it('refuses it between two concurrent transactions', async () => {
+      const [c, p] = [await userId('customer1'), await userId('provider1')];
+      const first = (await insert(c)).rows[0].id;
+      const second = (await insert(c)).rows[0].id;
+      const assign = "UPDATE service_requests SET status = 'ACCEPTED', provider_id = $1 WHERE id = $2";
+      const a = await pool.connect();
+      const b = await pool.connect();
+      try {
+        await a.query('BEGIN');
+        await b.query('BEGIN');
+        await a.query(assign, [p, first]);
+        const blocked = b.query(assign, [p, second]).then(() => null, (e) => e);
+        await waitForBlocked(1);
+        await a.query('COMMIT');
+        expect(await blocked).toMatchObject({ code: '23505' });
+      } finally {
+        await a.query('ROLLBACK');
+        await b.query('ROLLBACK');
+        a.release();
+        b.release();
+      }
+    });
+
+    it('enforces user roles', async () => {
+      const [c, c2, p] = [await userId('customer1'), await userId('customer2'), await userId('provider1')];
+      await expect(insert(p)).rejects.toMatchObject({ constraint: 'request_customer_has_role' });
+      await expect(insert(c, c2, 'ACCEPTED')).rejects.toMatchObject({ constraint: 'request_provider_has_role' });
+      await expect(pool.query('UPDATE users SET is_available = true WHERE id = $1', [c]))
+        .rejects.toMatchObject({ constraint: 'only_providers_available' });
+    });
+
+    it('requires provider and status to match', async () => {
+      await expect(insert(await userId('customer1'), null, 'ACCEPTED'))
+        .rejects.toMatchObject({ constraint: 'provider_matches_status' });
+    });
+  });
+
+  it('refuses to seed outside development and test', async () => {
+    const original = process.env.NODE_ENV;
+    try {
+      for (const env of ['production', 'staging', '']) {
+        process.env.NODE_ENV = env;
+        await expect(seedUsers(pool, PASSWORD)).rejects.toThrow('Seeding is allowed only');
+      }
+    } finally {
+      process.env.NODE_ENV = original;
+    }
   });
 });

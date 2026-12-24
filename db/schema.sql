@@ -29,3 +29,32 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_active_request_per_provider
   ON service_requests (provider_id) WHERE status = 'ACCEPTED';
 CREATE INDEX IF NOT EXISTS requests_customer_idx ON service_requests (customer_id);
 CREATE INDEX IF NOT EXISTS requests_pending_idx ON service_requests (created_at) WHERE status = 'PENDING';
+
+-- Role enforcement. Safe to run again, and upgrades a database created by the first version.
+-- Composite foreign keys make the database check the role of the referenced user.
+ALTER TABLE service_requests
+  ADD COLUMN IF NOT EXISTS customer_role text NOT NULL DEFAULT 'CUSTOMER',
+  ADD COLUMN IF NOT EXISTS provider_role text NOT NULL DEFAULT 'PROVIDER';
+
+ALTER TABLE service_requests
+  DROP CONSTRAINT IF EXISTS request_customer_has_role,
+  DROP CONSTRAINT IF EXISTS request_provider_has_role,
+  DROP CONSTRAINT IF EXISTS request_customer_role_fixed,
+  DROP CONSTRAINT IF EXISTS request_provider_role_fixed;
+
+ALTER TABLE users
+  DROP CONSTRAINT IF EXISTS users_id_role_unique,
+  DROP CONSTRAINT IF EXISTS only_providers_available;
+
+ALTER TABLE users
+  ADD CONSTRAINT users_id_role_unique UNIQUE (id, role),
+  ADD CONSTRAINT only_providers_available CHECK (role = 'PROVIDER' OR NOT is_available);
+
+ALTER TABLE service_requests
+  ADD CONSTRAINT request_customer_role_fixed CHECK (customer_role = 'CUSTOMER'),
+  ADD CONSTRAINT request_provider_role_fixed CHECK (provider_role = 'PROVIDER'),
+  ADD CONSTRAINT request_customer_has_role
+    FOREIGN KEY (customer_id, customer_role) REFERENCES users (id, role),
+  -- Not checked while provider_id is NULL.
+  ADD CONSTRAINT request_provider_has_role
+    FOREIGN KEY (provider_id, provider_role) REFERENCES users (id, role);

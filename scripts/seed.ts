@@ -3,8 +3,17 @@ import { join } from 'path';
 import { hash } from 'bcryptjs';
 import { Pool } from 'pg';
 
-export async function setupDatabase(pool: Pool, password: string) {
+const SEED_ENVIRONMENTS = ['development', 'test'];
+
+export const canSeed = () => SEED_ENVIRONMENTS.includes(process.env.NODE_ENV ?? '');
+
+export async function applySchema(pool: Pool) {
   await pool.query(readFileSync(join(__dirname, '../db/schema.sql'), 'utf8'));
+}
+
+export async function seedUsers(pool: Pool, password: string) {
+  // Allow-list: an unset NODE_ENV is refused too.
+  if (!canSeed()) throw new Error('Seeding is allowed only when NODE_ENV is development or test');
   const passwordHash = await hash(password, 10);
   const users = [
     ['customer1@test.local', 'CUSTOMER'],
@@ -19,4 +28,9 @@ export async function setupDatabase(pool: Pool, password: string) {
       [email, passwordHash, role],
     );
   }
+}
+
+export async function setupDatabase(pool: Pool, password: string) {
+  await applySchema(pool);
+  await seedUsers(pool, password);
 }
